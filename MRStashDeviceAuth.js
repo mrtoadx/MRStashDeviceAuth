@@ -1,11 +1,11 @@
 /**
- * StashDeviceAuth — stashdeviceauth.js  v0.5.0
+ * MRStashDeviceAuth — MRStashDeviceAuth.js  v0.5.0
  *
  * Injected into Stash's web UI by the plugin system.
  *
  * What this does:
  *  1. Pings sidecar /health on every page load and every 15 s.
- *  2. If sidecar is down, fires runPluginTask("StashDeviceAuth", "Start Sidecar")
+ *  2. If sidecar is down, fires runPluginTask("MRStashDeviceAuth", "Start Sidecar")
  *     via Stash's GraphQL — fully self-healing, no CLI needed.
  *  3. Injects a small status icon into Stash's existing top navbar
  *     (.navbar-buttons).
@@ -17,7 +17,7 @@
  * Why a new tab instead of in-page routing:
  *   PluginApi.register.route() registers a sidebar entry and URL, but the
  *   component.mount() callback is not reliably invoked across Stash versions —
- *   resulting in a blank page at /plugin/stashdeviceauth.  The sidecar already
+ *   resulting in a blank page at /plugin/MRStashDeviceAuth.  The sidecar already
  *   serves a fully-featured management UI at http://<host>:9997/ that works in
  *   any browser; opening it in a new tab is the simplest, most robust path.
  *
@@ -28,7 +28,7 @@
 (function () {
     "use strict";
 
-    const PLUGIN_ID    = "stashdeviceauth";
+    const PLUGIN_ID    = "MRStashDeviceAuth";
     const DEFAULT_SIDECAR_PORT = 9997;
     let   SIDECAR_BASE = `http://${window.location.hostname}:${DEFAULT_SIDECAR_PORT}`;
     const HEALTH_INTERVAL_MS = 15_000;
@@ -56,7 +56,7 @@
         try {
             const data      = await gql(`query { configuration { plugins } }`);
             const pluginCfg = data?.data?.configuration?.plugins;
-            const settings  = pluginCfg?.[PLUGIN_ID] || pluginCfg?.["StashDeviceAuth"] || {};
+            const settings  = pluginCfg?.[PLUGIN_ID] || pluginCfg?.["MRStashDeviceAuth"] || {};
             const port      = parseInt(settings?.sidecar_port, 10);
             if (port && port > 0 && port < 65536) {
                 SIDECAR_BASE = `http://${window.location.hostname}:${port}`;
@@ -98,7 +98,7 @@
             const plugins = data?.data?.plugins ?? [];
             const plugin  =
                 plugins.find((p) => p.id === PLUGIN_ID) ||
-                plugins.find((p) => p.name === "StashDeviceAuth");
+                plugins.find((p) => p.name === "MRStashDeviceAuth");
 
             if (!plugin) {
                 console.warn(`[${PLUGIN_ID}] Plugin not found.`);

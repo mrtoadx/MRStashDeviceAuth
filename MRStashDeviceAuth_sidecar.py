@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-StashDeviceAuth Sidecar — stashdeviceauth_sidecar.py  v0.3.0
+MRStashDeviceAuth Sidecar — MRStashDeviceAuth_sidecar.py  v0.3.0
 
 Flask HTTP server that runs inside the Stash Docker container on port 9997
 (configurable). Stash executes this via the plugin task system.
@@ -82,10 +82,10 @@ from flask import Flask, Response, jsonify, request, stream_with_context, abort
 # ---------------------------------------------------------------------------
 logging.basicConfig(
     level=logging.INFO,
-    format="[StashDeviceAuth] %(asctime)s %(levelname)s %(message)s",
+    format="[MRStashDeviceAuth] %(asctime)s %(levelname)s %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )
-log = logging.getLogger("stashdeviceauth")
+log = logging.getLogger("MRStashDeviceAuth")
 
 try:
     import yaml
@@ -94,7 +94,7 @@ try:
     log.info("All dependencies imported successfully.")
 except ImportError as exc:
     logging.basicConfig()
-    logging.getLogger("stashdeviceauth").error(
+    logging.getLogger("MRStashDeviceAuth").error(
         "Missing dependency — run: pip3 install flask requests pyyaml --break-system-packages\n%s", exc
     )
     sys.exit(1)
@@ -840,7 +840,7 @@ APPROVAL_UI = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>StashDeviceAuth</title>
+<title>MRStashDeviceAuth</title>
 <style>
   :root {
     --bg:#0e0e12;--surface:#18181f;--border:#2a2a38;--accent:#7c6af7;
@@ -895,7 +895,7 @@ APPROVAL_UI = r"""<!DOCTYPE html>
 </head>
 <body>
 <div class="hrow">
-  <div><h1>StashDeviceAuth</h1><p class="sub">Device pairing &amp; stream access management</p></div>
+  <div><h1>MRStashDeviceAuth</h1><p class="sub">Device pairing &amp; stream access management</p></div>
   <span class="pill"><span class="dot"></span>Sidecar running</span>
 </div>
 
@@ -1104,7 +1104,7 @@ def main():
     devices = _load_devices()
 
     port = _get_port(stash_input)
-    log.info("Starting StashDeviceAuth sidecar on :%d (PID %d)", port, os.getpid())
+    log.info("Starting MRStashDeviceAuth sidecar on :%d (PID %d)", port, os.getpid())
 
     # Daemonize — detach from Stash's task runner so the task completes
     # immediately while the sidecar keeps running in the background.

@@ -1,4 +1,4 @@
-# StashDeviceAuth
+# MRStashDeviceAuth
 
 A Stash plugin that lets VR headsets (Meta Quest, etc.) authenticate against
 your Stash library without ever receiving your raw API key. It pairs devices
@@ -22,7 +22,7 @@ Pairing UI             ──────▶  :9997/pair                    ┘
 ```
 
 - Port **9999** — Stash itself (never exposed to headset directly)
-- Port **9997** — StashDeviceAuth sidecar (headset talks to this)
+- Port **9997** — MRStashDeviceAuth sidecar (headset talks to this)
 
 ---
 
@@ -36,10 +36,10 @@ docker inspect stash | grep -A2 Mounts
 
 # Clone — adjust the path to match your volume mount
 cd /your/appdata/stash/plugins
-git clone https://github.com/kroecks/StashDeviceAuth
+git clone https://github.com/mrtoadx/MRStashDeviceAuth
 ```
 
-The folder must be named `StashDeviceAuth` and contain all three plugin files.
+The folder must be named `MRStashDeviceAuth` and contain all three plugin files.
 
 ### 2. Install Python dependencies inside the container
 
@@ -73,7 +73,7 @@ sidecar starts automatically.
 ## Update
 
 ```bash
-cd /your/appdata/stash/plugins/StashDeviceAuth
+cd /your/appdata/stash/plugins/MRStashDeviceAuth
 git pull
 ```
 
@@ -165,7 +165,7 @@ built-in VideoPlayer without a third-party plugin (AVPro Video, HISPlayer).
 
 **Sidecar won't start**
 ```bash
-docker exec -it stash python3 /root/.stash/plugins/StashDeviceAuth/stashdeviceauth_sidecar.py
+docker exec -it stash python3 /root/.stash/plugins/MRStashDeviceAuth/MRStashDeviceAuth_sidecar.py
 ```
 Watch for import errors — usually a missing pip package.
 
@@ -183,6 +183,6 @@ docker logs stash --tail 50
 ```
 
 **pairing.json location**
-Written next to `stashdeviceauth_sidecar.py` inside the container, which is
-`/root/.stash/plugins/StashDeviceAuth/pairing.json` on the host volume — it
+Written next to `MRStashDeviceAuth_sidecar.py` inside the container, which is
+`/root/.stash/plugins/MRStashDeviceAuth/pairing.json` on the host volume — it
 survives container restarts automatically.
