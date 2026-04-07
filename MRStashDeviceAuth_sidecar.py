@@ -1,63 +1,57 @@
 #!/usr/bin/env python3
 """
-MRStashDeviceAuth Sidecar — MRStashDeviceAuth_sidecar.py  v0.3.0
+StashDeviceAuth Sidecar — stashdeviceauth_sidecar.py  v0.4.0
 
 Flask HTTP server that runs inside the Stash Docker container on port 9997
 (configurable). Stash executes this via the plugin task system.
 
+Changelog v0.4.0
+----------------
+- SECURITY: Admin endpoints (/pending, /devices, /pair/approve, /pair/deny,
+  /revoke, /logs) now require an X-Admin-Secret header. The secret is
+  generated on first boot, persisted to admin_secret.txt (0600), and exposed
+  to the Stash UI via a plugin asset file that only authenticated Stash
+  sessions can read.
+- The public management HTML UI has been removed. The root page is now a
+  static stub directing users to open Stash. All device management happens
+  inside a modal in the Stash SPA (stashdeviceauth.js).
+- /pair/approve, /pair/deny, /revoke now return JSON instead of redirecting,
+  and accept both JSON and form bodies for backward compatibility.
+- Streaming, screenshot, graphql proxy, /pair, /pair/status, /auth/validate,
+  and /health remain unauthenticated or device-token-gated as before — they
+  are either the pairing bootstrap or gated by the per-device UUID token.
+
 Endpoints
 ---------
-  GET  /health                    Liveness check
-  GET  /logs?n=<lines>            Tail last N lines of sidecar.log (default 150)
-  POST /pair                      Request a pairing code  {"device_name": "..."}
-  POST /pair/approve              Approve a code (form: code=XXXXXX)
-  POST /pair/deny                 Deny a code   (form: code=XXXXXX)
-  GET  /devices                   List paired devices (JSON)
-  GET  /pending                   List pending codes  (JSON)
-  POST /revoke                    Revoke a device token {"token_id": "..."}
-  POST /graphql                   Authenticated GraphQL proxy to Stash:9999
-  GET  /stream/<scene_id>         Authenticated video stream proxy (Range aware)
-  GET  /                          Approval/management web UI
+  Open (intentionally):
+    GET  /health                    Liveness check
+    GET  /                          Static info stub
+    POST /pair                      Request a pairing code
+    GET  /pair/status?code=...      Headset polls for approval
+    POST /auth/validate             Headset validates stored token
+    POST /graphql                   Authenticated GraphQL proxy (device token)
+    GET  /stream/<scene_id>         Authenticated stream proxy (device token)
+    GET  /screenshot/<scene_id>     Authenticated screenshot proxy (device token)
 
-Changelog v0.3.1
-----------------
-- Added GET /pair/status?code=XXXXXX so Unity can poll for approval
-  without relying on the browser-form flow.
-- approved_codes dict holds {token, device_name} for 60 s after approval
-  so the poll can pick it up even if it fires slightly after approve.
-- POST /pair/approve now also writes to approved_codes before clearing
-  the pending entry, so both the web UI and Unity poll work correctly.
-- POST /auth/validate added (GET also accepted) so Unity can verify a
-  stored token on launch.
+  Admin-secret gated:
+    GET  /logs?n=<lines>            Tail sidecar.log
+    GET  /pending                   List pending pairing codes
+    GET  /devices                   List paired devices
+    POST /pair/approve              Approve a pairing code
+    POST /pair/deny                 Deny a pairing code
+    POST /revoke                    Revoke a device token
 
 Auth model
 ----------
-  Headset sends:  Authorization: Bearer <device-token-uuid>
-  Sidecar injects the real Stash API key before forwarding to localhost:9999.
-  The raw API key is never sent to the headset.
-
-Stream proxy
-------------
-  Unity 6 VideoPlayer on Android/Quest uses ExoPlayer under the hood which
-  issues Range requests for seeking. The proxy forwards Range headers and
-  streams the Stash response back in chunks, preserving 206 Partial Content
-  and all relevant headers (Content-Range, Content-Type, Content-Length).
-
-  Usage from Unity:
-    string url = $"http://<pi-ip>:9997/stream/{sceneId}?token={deviceToken}";
-    videoPlayer.url = url;
-
-Docker / OMV notes
-------------------
-  - This script runs INSIDE the container; localhost:9999 is Stash itself.
-  - Stash config is at /root/.stash/config.yml inside the container.
-  - Port 9997 must be exposed in your docker-compose.yml:
-      ports:
-        - "9997:9997"
-  - pairing.json is written next to this script (inside the plugins volume).
+  Headset       → Authorization: Bearer <device-token-uuid>
+                  or ?token=<uuid> (for VideoPlayer stream URLs)
+  Stash UI      → X-Admin-Secret: <64-hex-secret>
+                  Secret is read from a plugin asset file that only
+                  authenticated Stash users can fetch.
 """
 
 import json
+import hmac
 import os
 import random
 import re
@@ -68,33 +62,29 @@ import uuid
 import logging
 import signal
 import atexit
-import select
 from collections import deque
 from datetime import datetime, timezone
+from functools import wraps
 from pathlib import Path
-
-import yaml
-import requests
-from flask import Flask, Response, jsonify, request, stream_with_context, abort
 
 # ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------
 logging.basicConfig(
     level=logging.INFO,
-    format="[MRStashDeviceAuth] %(asctime)s %(levelname)s %(message)s",
+    format="[StashDeviceAuth] %(asctime)s %(levelname)s %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )
-log = logging.getLogger("MRStashDeviceAuth")
+log = logging.getLogger("stashdeviceauth")
 
 try:
     import yaml
     import requests
-    from flask import Flask, Response, jsonify, request, stream_with_context, abort
+    from flask import Flask, Response, jsonify, request, stream_with_context, abort, redirect
     log.info("All dependencies imported successfully.")
 except ImportError as exc:
     logging.basicConfig()
-    logging.getLogger("MRStashDeviceAuth").error(
+    logging.getLogger("stashdeviceauth").error(
         "Missing dependency — run: pip3 install flask requests pyyaml --break-system-packages\n%s", exc
     )
     sys.exit(1)
@@ -107,25 +97,26 @@ except ImportError:
     HAS_PILLOW = False
     log.warning("Pillow not installed — screenshot resizing disabled. Run: pip3 install Pillow --break-system-packages")
 
-from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
-
 # ---------------------------------------------------------------------------
 # Paths & constants
 # ---------------------------------------------------------------------------
-PLUGIN_DIR   = Path(__file__).parent.resolve()
-PAIRING_FILE = PLUGIN_DIR / "pairing.json"
-LOG_FILE     = PLUGIN_DIR / "sidecar.log"
-PID_FILE     = Path("/tmp/stashvr_sidecar.pid")
+PLUGIN_DIR        = Path(__file__).parent.resolve()
+PAIRING_FILE      = PLUGIN_DIR / "pairing.json"
+LOG_FILE          = PLUGIN_DIR / "sidecar.log"
+PID_FILE          = Path("/tmp/stashvr_sidecar.pid")
+ADMIN_SECRET_FILE = PLUGIN_DIR / "admin_secret.txt"
+ASSETS_DIR        = PLUGIN_DIR / "assets"
+ADMIN_SECRET_ASSET = ASSETS_DIR / "admin_secret.json"
 
 STASH_CONFIG_PATH = Path(os.environ.get("STASH_CONFIG", "/root/.stash/config.yml"))
 STASH_BASE        = "http://localhost:9999"
 STASH_GRAPHQL_URL = f"{STASH_BASE}/graphql"
 
-CODE_TTL_SECONDS    = 300    # 5 min — pending code lifetime
-APPROVED_TTL_SECONDS = 60   # 60 s  — how long approved_codes keeps the result
-DEFAULT_PORT        = 9997
-STREAM_CHUNK_SIZE   = 1024 * 64
-LOG_MAX_LINES       = 1000
+CODE_TTL_SECONDS     = 300
+APPROVED_TTL_SECONDS = 60
+DEFAULT_PORT         = 9997
+STREAM_CHUNK_SIZE    = 1024 * 64
+LOG_MAX_LINES        = 1000
 
 # ---------------------------------------------------------------------------
 # In-memory state
@@ -134,6 +125,63 @@ pending_codes:  dict = {}   # code  -> {device_name, expires_at}
 approved_codes: dict = {}   # code  -> {token, device_name, approved_at}
 devices:        dict = {}   # token -> {device_name, paired_at, last_seen}
 state_lock = threading.Lock()
+
+ADMIN_SECRET: str = ""  # set in main()
+
+
+# ---------------------------------------------------------------------------
+# Admin secret management
+# ---------------------------------------------------------------------------
+
+def _load_or_create_admin_secret() -> str:
+    """
+    Read admin_secret.txt, or generate a new 64-char hex secret if the file
+    doesn't exist or is empty. Also writes the secret to a plugin asset file
+    so the Stash UI (via authenticated /plugin/StashDeviceAuth/assets/ path)
+    can read it.
+    """
+    secret = ""
+    if ADMIN_SECRET_FILE.exists():
+        try:
+            secret = ADMIN_SECRET_FILE.read_text().strip()
+        except Exception as exc:
+            log.warning("Could not read admin secret file: %s — regenerating.", exc)
+
+    if not secret:
+        secret = uuid.uuid4().hex + uuid.uuid4().hex  # 64 hex chars
+        try:
+            ADMIN_SECRET_FILE.write_text(secret)
+            os.chmod(ADMIN_SECRET_FILE, 0o600)
+            log.info("Generated new admin secret at %s", ADMIN_SECRET_FILE)
+        except Exception as exc:
+            log.error("Could not write admin secret: %s", exc)
+
+    # Mirror the secret into the plugin assets dir so the Stash UI can fetch it.
+    # This path is served by Stash itself, gated by the normal Stash session.
+    try:
+        ASSETS_DIR.mkdir(exist_ok=True)
+        ADMIN_SECRET_ASSET.write_text(json.dumps({"secret": secret}))
+        try:
+            os.chmod(ADMIN_SECRET_ASSET, 0o600)
+        except Exception:
+            pass
+    except Exception as exc:
+        log.warning("Could not write admin secret asset: %s", exc)
+
+    return secret
+
+
+def require_admin(fn):
+    """Decorator: require a valid X-Admin-Secret header."""
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        provided = request.headers.get("X-Admin-Secret", "")
+        if not ADMIN_SECRET or not provided:
+            return jsonify({"error": "admin auth required"}), 401
+        if not hmac.compare_digest(provided, ADMIN_SECRET):
+            return jsonify({"error": "admin auth required"}), 401
+        return fn(*args, **kwargs)
+    return wrapper
 
 
 # ---------------------------------------------------------------------------
@@ -157,11 +205,7 @@ def _save_devices() -> None:
 # Stash API key
 # ---------------------------------------------------------------------------
 
-def _read_stash_api_key() -> str | None:
-    """
-    Read the api_key from Stash's config.yml fresh each call so rotations
-    are picked up automatically. Returns None if the key isn't set.
-    """
+def _read_stash_api_key():
     try:
         cfg = yaml.safe_load(STASH_CONFIG_PATH.read_text())
         return cfg.get("api_key") or None
@@ -173,7 +217,6 @@ def _read_stash_api_key() -> str | None:
 
 
 def _stash_headers() -> dict:
-    """Return auth headers for talking to Stash internally."""
     h = {"Content-Type": "application/json"}
     key = _read_stash_api_key()
     if key:
@@ -182,138 +225,10 @@ def _stash_headers() -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Scene stream URL helper
+# Scene stream URL helpers
 # ---------------------------------------------------------------------------
 
-def _localize_stream_url(url: str) -> str:
-    """Replace localhost/127.0.0.1 with the externally reachable Stash host."""
-    # The sidecar's own host as seen by Unity is the same host Unity used to reach us
-    external_host = request.host.split(":")[0]  # e.g. "terropox"
-    stash_port = 9999
-    return re.sub(
-        r"https?://(localhost|127\.0\.0\.1)(:\d+)?",
-        f"http://{external_host}:{stash_port}",
-        url
-    )
-
-# ── Transcode generation ──────────────────────────────────────────────────────
-
-def _get_scene_transcode_status(scene_id: str) -> dict:
-    """
-    Check whether a pre-generated transcode file exists for this scene.
-    We use the scene's file metadata to determine if transcoding is needed,
-    then check the job queue. Since ScenePathsType no longer exposes the
-    transcode path, we trigger generation and rely on job queue polling.
-    """
-    query = """
-    query FindScene($id: ID!) {
-      findScene(id: $id) {
-        files {
-          width
-          height
-          video_codec
-        }
-      }
-    }
-    """
-    try:
-        resp = requests.post(
-            STASH_GRAPHQL_URL,
-            json={"query": query, "variables": {"id": scene_id}},
-            headers=_stash_headers(),
-            timeout=10,
-        )
-        payload = resp.json()
-        if "errors" in payload:
-            log.warning("GraphQL errors in transcode status for scene %s: %s", scene_id, payload["errors"])
-
-        data = payload.get("data")
-        if not data:
-            log.warning("No data in transcode status response for scene %s: %s", scene_id, payload)
-            return {"has_transcode": False, "transcode_url": None, "width": 0, "height": 0, "codec": ""}
-
-        scene = data.get("findScene")
-        if not scene:
-            log.warning("findScene returned null for scene %s", scene_id)
-            return {"has_transcode": False, "transcode_url": None, "width": 0, "height": 0, "codec": ""}
-
-        f = (scene.get("files") or [{}])[0]
-        return {
-            "has_transcode": False,   # can't detect pre-baked file via API anymore
-            "transcode_url": None,
-            "width":  f.get("width", 0),
-            "height": f.get("height", 0),
-            "codec":  f.get("video_codec", ""),
-        }
-    except Exception as exc:
-        log.warning("Could not check transcode status for scene %s: %s", scene_id, exc, exc_info=True)
-        return {"has_transcode": False, "transcode_url": None, "width": 0, "height": 0, "codec": ""}
-
-def _find_transcode_on_disk(scene_id: str) -> str | None:
-    """
-    Stash writes pre-generated transcodes to its cache directory.
-    Try to find it on disk since the API no longer exposes the path.
-    Returns a sidecar stream URL if found, None otherwise.
-    """
-    # Common Stash cache/transcode paths inside the container
-    candidate_dirs = [
-        Path("/root/.stash/cache"),
-        Path("/root/.stash/generated"),
-        Path("/data/generated"),   # common docker-compose volume path
-    ]
-    for base in candidate_dirs:
-        # Stash names transcode files after the scene ID
-        for pattern in [f"{scene_id}.mp4", f"{scene_id}_transcode.mp4"]:
-            candidate = base / pattern
-            if candidate.exists():
-                log.info("Found transcode on disk: %s", candidate)
-                return str(candidate)
-        # Also check one level deep (Stash sometimes uses subdirs)
-        for candidate in base.rglob(f"{scene_id}.mp4"):
-            log.info("Found transcode on disk (subdir): %s", candidate)
-            return str(candidate)
-    return None
-
-def _get_running_generate_job(scene_id: str) -> str | None:
-    """Return the job ID if a generate task is already running for this scene, else None."""
-    query = """
-    query Jobs {
-      jobQueue {
-        id
-        status
-        description
-      }
-    }
-    """
-    try:
-        resp = requests.post(
-            STASH_GRAPHQL_URL,
-            json={"query": query},
-            headers=_stash_headers(),
-            timeout=10,
-        )
-        payload = resp.json()
-        if "errors" in payload:
-            log.warning("GraphQL errors in jobQueue: %s", payload["errors"])
-
-        data = payload.get("data")
-        if not data:
-            log.warning("No data in jobQueue response: %s", payload)
-            return None
-
-        # jobQueue returns null when the queue is empty — that's normal
-        jobs = data.get("jobQueue") or []
-
-        for job in jobs:
-            if (job["status"] in ("READY", "RUNNING")
-                    and scene_id in (job.get("description") or "")):
-                return job["id"]
-    except Exception as exc:
-        log.warning("Could not query job queue: %s", exc, exc_info=True)
-    return None
-
-
-def _get_scene_streams(scene_id: str) -> dict | None:
+def _get_scene_streams(scene_id: str):
     query = """
     query FindScene($id: ID!) {
       findScene(id: $id) {
@@ -344,10 +259,6 @@ def _get_scene_streams(scene_id: str) -> dict | None:
         raw_stream = scene["paths"]["stream"]
         clean_stream = re.sub(r"[?&]apikey=[^&]*", "", raw_stream).rstrip("?&")
 
-        log.info("Scene %s streams: %s", scene_id,
-                 [(s.get("label"), s.get("mime_type"), s.get("url","")[:80])
-                  for s in scene.get("sceneStreams") or []])
-
         return {
             "direct":          clean_stream,
             "direct_with_key": raw_stream,
@@ -358,19 +269,19 @@ def _get_scene_streams(scene_id: str) -> dict | None:
         log.warning("Could not resolve streams for scene %s: %s", scene_id, exc, exc_info=True)
         return None
 
-def _get_scene_stream_url(scene_id: str) -> str | None:
+
+def _get_scene_stream_url(scene_id: str):
     info = _get_scene_streams(scene_id)
     if not info:
         return None
-    # "direct" is already the extensionless /scene/<id>/stream URL
     return info["direct"]
+
 
 # ---------------------------------------------------------------------------
 # Token validation
 # ---------------------------------------------------------------------------
 
 def _validate_token(token_id: str) -> bool:
-    """Return True and update last_seen if the token is valid."""
     with state_lock:
         if token_id not in devices:
             return False
@@ -380,15 +291,9 @@ def _validate_token(token_id: str) -> bool:
 
 
 def _extract_token() -> str:
-    """
-    Pull device token from:
-      1. Authorization: Bearer <token>   (GraphQL proxy)
-      2. ?token=<token>                  (stream URL, VideoPlayer can't set headers)
-    """
     auth = request.headers.get("Authorization", "")
     if auth.lower().startswith("bearer "):
         return auth[7:].strip()
-    # Also accept X-Device-Token (sent by Unity SidecarClient)
     xdt = request.headers.get("X-Device-Token", "").strip()
     if xdt:
         return xdt
@@ -399,17 +304,12 @@ def _extract_token() -> str:
 # Log tail helper
 # ---------------------------------------------------------------------------
 
-def _tail_log(n: int) -> list[str]:
-    """
-    Return the last *n* lines of sidecar.log as a list of strings.
-    Uses a deque for O(n) memory regardless of file size.
-    Never returns more than LOG_MAX_LINES lines.
-    """
+def _tail_log(n: int):
     n = min(max(1, n), LOG_MAX_LINES)
     if not LOG_FILE.exists():
         return ["(log file not found)"]
     try:
-        buf: deque[str] = deque(maxlen=n)
+        buf: deque = deque(maxlen=n)
         with LOG_FILE.open("r", errors="replace") as fh:
             for line in fh:
                 buf.append(line.rstrip("\n"))
@@ -420,22 +320,28 @@ def _tail_log(n: int) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# Internal helpers
+# State helpers
 # ---------------------------------------------------------------------------
 
 def _purge_expired_codes() -> None:
-    """Remove stale pending codes. Call inside state_lock."""
     now = time.time()
     for c in [c for c, info in pending_codes.items() if info["expires_at"] < now]:
         del pending_codes[c]
 
 
 def _purge_approved_codes() -> None:
-    """Remove approved_codes entries older than APPROVED_TTL_SECONDS."""
     now = time.time()
     for c in [c for c, info in approved_codes.items()
               if now - info["approved_at"] > APPROVED_TTL_SECONDS]:
         del approved_codes[c]
+
+
+def _get_code_from_request() -> str:
+    """Accept code from either JSON body or form body."""
+    if request.is_json:
+        body = request.get_json(silent=True) or {}
+        return str(body.get("code", "")).strip()
+    return (request.form.get("code") or "").strip()
 
 
 # ---------------------------------------------------------------------------
@@ -449,7 +355,7 @@ def add_cors(response):
     response.headers["Access-Control-Allow-Origin"] = "*"
     response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
     response.headers["Access-Control-Allow-Headers"] = (
-        "Content-Type, Authorization, X-Device-Token"
+        "Content-Type, Authorization, X-Device-Token, X-Admin-Secret"
     )
     return response
 
@@ -460,7 +366,7 @@ def options_handler(path=""):
     return "", 204
 
 
-# ── health ────────────────────────────────────────────────────────────────────
+# ── Public / info ─────────────────────────────────────────────────────────────
 
 @app.get("/health")
 def health():
@@ -468,19 +374,36 @@ def health():
     return jsonify({"status": "ok", "pid": os.getpid(), "stash_key_set": bool(key)})
 
 
-# ── logs ──────────────────────────────────────────────────────────────────────
+_STUB_HTML = """<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<title>StashDeviceAuth</title>
+<style>
+body{font-family:system-ui,-apple-system,sans-serif;background:#0e0e12;color:#d4d4d8;
+     padding:2rem;max-width:40rem;margin:auto;line-height:1.6}
+h1{color:#fff;font-size:1.4rem;margin-bottom:.5rem}
+p{color:#a1a1aa}
+code{background:#18181f;padding:.15rem .4rem;border-radius:4px;font-size:.85em}
+</style></head><body>
+<h1>StashDeviceAuth Sidecar</h1>
+<p>This service is managed from inside Stash. Open Stash in your browser,
+sign in, and click the <strong>device auth</strong> icon in the top navigation bar
+to manage pairing requests and paired devices.</p>
+<p>Device streaming endpoints (<code>/stream</code>, <code>/graphql</code>) remain
+available to headsets with a valid device token.</p>
+</body></html>"""
+
+
+@app.get("/")
+def root():
+    return _STUB_HTML, 200, {"Content-Type": "text/html; charset=utf-8"}
+
+
+# ── Admin: logs ───────────────────────────────────────────────────────────────
 
 @app.get("/logs")
+@require_admin
 def get_logs():
-    """
-    Return the last N lines of sidecar.log as JSON.
-
-    Query params:
-      n  — number of lines to return (1–1000, default 150)
-
-    Response:
-      {"lines": ["line1", "line2", ...], "total": <int>}
-    """
     try:
         n = int(request.args.get("n", 150))
     except (TypeError, ValueError):
@@ -489,7 +412,7 @@ def get_logs():
     return jsonify({"lines": lines, "total": len(lines)})
 
 
-# ── pairing ───────────────────────────────────────────────────────────────────
+# ── Pairing (open: /pair and /pair/status) ───────────────────────────────────
 
 @app.post("/pair")
 def pair():
@@ -508,15 +431,6 @@ def pair():
 
 @app.get("/pair/status")
 def pair_status():
-    """
-    Unity polls this endpoint after displaying the code to the user.
-
-    Response body:
-      {"status": "pending"}
-      {"status": "approved", "token": "<uuid>"}
-      {"status": "denied"}
-      {"status": "expired"}
-    """
     code = request.args.get("code", "").strip()
     if not code:
         return jsonify({"error": "code query param required"}), 400
@@ -525,26 +439,24 @@ def pair_status():
         _purge_expired_codes()
         _purge_approved_codes()
 
-        # 1. Already approved — return the token
         if code in approved_codes:
             entry = approved_codes[code]
+            if entry.get("denied"):
+                return jsonify({"status": "denied"})
             return jsonify({"status": "approved", "token": entry["token"]})
 
-        # 2. Still pending
         if code in pending_codes:
             return jsonify({"status": "pending"})
 
-    # 3. Not in pending and not in approved → either denied or expired
     return jsonify({"status": "expired"})
 
 
+# ── Admin: pairing approval ──────────────────────────────────────────────────
+
 @app.post("/pair/approve")
+@require_admin
 def approve():
-    """
-    Called by the web UI when an admin clicks Approve.
-    Moves the code from pending → approved_codes (for Unity to poll) → devices.
-    """
-    code = (request.form.get("code") or "").strip()
+    code = _get_code_from_request()
     with state_lock:
         _purge_expired_codes()
         entry = pending_codes.pop(code, None)
@@ -560,7 +472,6 @@ def approve():
     }
 
     with state_lock:
-        # Write to approved_codes so /pair/status poll can pick it up
         approved_codes[code] = {
             "token":       token,
             "device_name": entry["device_name"],
@@ -570,28 +481,30 @@ def approve():
         _save_devices()
 
     log.info("Device '%s' approved — token %s…", entry["device_name"], token[:8])
-
-    # Redirect back to the management UI so the browser doesn't show raw JSON
-    from flask import redirect
-    return redirect("/")
+    return jsonify({
+        "status":      "approved",
+        "device_name": entry["device_name"],
+        "token_hint":  token[:8],
+    })
 
 
 @app.post("/pair/deny")
+@require_admin
 def deny():
-    code = (request.form.get("code") or "").strip()
+    code = _get_code_from_request()
     with state_lock:
         pending_codes.pop(code, None)
-        # Mark as denied so /pair/status returns "denied" rather than "expired"
         approved_codes[code] = {
             "token":       None,
             "device_name": "",
             "approved_at": time.time(),
             "denied":      True,
         }
-    return redirect("/")
+    log.info("Pairing code %s denied", code)
+    return jsonify({"status": "denied"})
 
 
-# ── auth/validate ─────────────────────────────────────────────────────────────
+# ── Auth validate (device-token gated) ───────────────────────────────────────
 
 @app.route("/auth/validate", methods=["GET", "POST"])
 def auth_validate():
@@ -599,7 +512,6 @@ def auth_validate():
     if not _validate_token(token_id):
         return jsonify({"status": "invalid"}), 401
 
-    # Return the Stash URL and API key so the client can talk directly
     api_key = _read_stash_api_key()
     external_host = request.host.split(":")[0]
     stash_url = f"http://{external_host}:9999"
@@ -611,9 +523,10 @@ def auth_validate():
     })
 
 
-# ── device management ─────────────────────────────────────────────────────────
+# ── Admin: device management ─────────────────────────────────────────────────
 
 @app.get("/devices")
+@require_admin
 def list_devices():
     with state_lock:
         result = [
@@ -630,6 +543,7 @@ def list_devices():
 
 
 @app.get("/pending")
+@require_admin
 def list_pending():
     with state_lock:
         _purge_expired_codes()
@@ -645,8 +559,10 @@ def list_pending():
 
 
 @app.post("/revoke")
+@require_admin
 def revoke():
-    token_id = (request.get_json(silent=True) or {}).get("token_id", "")
+    body = request.get_json(silent=True) or {}
+    token_id = body.get("token_id", "")
     with state_lock:
         if token_id not in devices:
             return jsonify({"error": "Unknown device"}), 404
@@ -656,14 +572,10 @@ def revoke():
     return jsonify({"status": "revoked", "device_name": name})
 
 
-# ── GraphQL proxy ─────────────────────────────────────────────────────────────
+# ── GraphQL proxy (device-token gated) ───────────────────────────────────────
 
 @app.post("/graphql")
 def graphql_proxy():
-    """
-    Validates the device token, injects the real API key, and forwards the
-    GraphQL request to Stash. The raw API key is never sent to the headset.
-    """
     token_id = _extract_token()
     if not _validate_token(token_id):
         abort(401, description="Invalid or missing device token.")
@@ -687,7 +599,7 @@ def graphql_proxy():
         return jsonify({"error": "Stash GraphQL request timed out"}), 504
 
 
-# ── Stream proxy ──────────────────────────────────────────────────────────────
+# ── Stream proxy (device-token gated) ────────────────────────────────────────
 
 _FORWARD_RESPONSE_HEADERS = {
     "Content-Type", "Content-Length", "Content-Range",
@@ -697,16 +609,6 @@ _FORWARD_RESPONSE_HEADERS = {
 
 @app.get("/stream/<scene_id>")
 def stream_proxy(scene_id: str):
-    """
-    Authenticated video stream proxy.
-
-    Unity 6 VideoPlayer on Meta Quest uses ExoPlayer internally, which sends
-    HTTP Range requests to implement seek/scrub. This endpoint:
-      1. Validates the device token (from ?token= query param).
-      2. Resolves the Stash stream URL via GraphQL.
-      3. Forwards the request to Stash with the real API key injected.
-      4. Streams the response back in chunks, preserving Range/206 semantics.
-    """
     token_id = _extract_token()
     if not _validate_token(token_id):
         abort(401, description="Invalid or missing device token.")
@@ -752,6 +654,7 @@ def stream_proxy(scene_id: str):
         headers=response_headers,
     )
 
+
 @app.get("/screenshot/<scene_id>")
 def screenshot_proxy(scene_id: str):
     token_id = _extract_token()
@@ -768,21 +671,18 @@ def screenshot_proxy(scene_id: str):
     if t:
         screenshot_url += f"?t={t}"
 
-    # ── NEW: optional max width cap ──────────────────────────────────────
-    max_w = request.args.get("width", type=int)   # e.g. ?width=512
+    max_w = request.args.get("width", type=int)
 
     try:
         upstream = requests.get(
             screenshot_url,
             headers=upstream_headers,
-            stream=not max_w,   # if resizing, we need the full body first
+            stream=not max_w,
             timeout=(5, 30),
         )
     except requests.exceptions.ConnectionError:
         return jsonify({"error": "Could not reach Stash screenshot endpoint"}), 502
 
-    # ── Resize path ──────────────────────────────────────────────────────
-    # ── Resize path ──────────────────────────────────────────────────────
     if max_w and upstream.status_code == 200 and HAS_PILLOW:
         try:
             import io as _io
@@ -805,9 +705,8 @@ def screenshot_proxy(scene_id: str):
                 },
             )
         except Exception as exc:
-            log.warning("Resize failed for scene %s: %s — sending original", scene_id, exc)            # fall through to passthrough below
+            log.warning("Resize failed for scene %s: %s — sending original", scene_id, exc)
 
-    # ── Passthrough (no resize, or resize failed) ────────────────────────
     _SCREENSHOT_FORWARD_HEADERS = {
         "Content-Type", "Content-Length", "Cache-Control",
         "Last-Modified", "ETag",
@@ -830,190 +729,6 @@ def screenshot_proxy(scene_id: str):
         status=upstream.status_code,
         headers=response_headers,
     )
-
-
-
-# ── Management UI ─────────────────────────────────────────────────────────────
-
-APPROVAL_UI = r"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>MRStashDeviceAuth</title>
-<style>
-  :root {
-    --bg:#0e0e12;--surface:#18181f;--border:#2a2a38;--accent:#7c6af7;
-    --accent2:#e06c75;--text:#d4d4d8;--muted:#71717a;--green:#4ade80;--r:10px;
-  }
-  *{box-sizing:border-box;margin:0;padding:0}
-  body{background:var(--bg);color:var(--text);font-family:'Segoe UI',system-ui,sans-serif;
-       min-height:100vh;padding:2rem 1rem}
-  h1{font-size:1.5rem;font-weight:700;color:#fff;margin-bottom:.25rem}
-  .sub{color:var(--muted);font-size:.875rem;margin-bottom:2rem}
-  section{margin-bottom:2rem}
-  h2{font-size:.75rem;font-weight:600;letter-spacing:.1em;text-transform:uppercase;
-     color:var(--muted);margin-bottom:1rem}
-  .card{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);
-        padding:1rem 1.25rem;margin-bottom:.75rem;display:flex;align-items:center;
-        justify-content:space-between;gap:1rem}
-  .info strong{color:#fff;font-size:.95rem}
-  .info small{color:var(--muted);font-size:.8rem;display:block;margin-top:.2rem}
-  .code{font-family:monospace;font-size:1.75rem;font-weight:700;letter-spacing:.25em;
-        color:var(--accent);background:#1e1b38;padding:.25rem .75rem;border-radius:6px}
-  .actions{display:flex;gap:.5rem;flex-shrink:0}
-  button{cursor:pointer;border:none;border-radius:6px;padding:.4rem .9rem;
-         font-size:.8rem;font-weight:600;transition:opacity .15s}
-  button:hover{opacity:.8}
-  .btn-approve{background:var(--accent);color:#fff}
-  .btn-deny{background:var(--border);color:var(--text)}
-  .btn-revoke{background:#3b1a1a;color:var(--accent2);border:1px solid #5c2626}
-  .empty{color:var(--muted);font-size:.875rem;padding:.75rem 0}
-  .dot{width:8px;height:8px;border-radius:50%;background:var(--green);
-       display:inline-block;margin-right:.4rem;animation:pulse 2s infinite}
-  @keyframes pulse{0%,100%{opacity:1}50%{opacity:.4}}
-  .hrow{display:flex;align-items:center;gap:.75rem;margin-bottom:2rem}
-  .pill{font-size:.7rem;font-weight:600;padding:.2rem .6rem;border-radius:999px;
-        background:#0f2b1a;color:var(--green);border:1px solid #1a4a2a}
-  .stream-url{font-family:monospace;font-size:.72rem;color:var(--muted);
-              word-break:break-all;margin-top:.35rem;padding:.3rem .5rem;
-              background:#111118;border-radius:4px;border:1px solid var(--border)}
-  .log-toolbar{display:flex;align-items:center;gap:.6rem;margin-bottom:.5rem}
-  .log-toolbar label{color:var(--muted);font-size:.75rem}
-  .log-toolbar select{background:#27272a;color:var(--text);border:1px solid #3f3f46;
-                       border-radius:4px;padding:.2rem .4rem;font-size:.75rem;cursor:pointer}
-  #log-wrap{position:relative;background:#0b0b0e;border:1px solid var(--border);border-radius:var(--r);overflow:hidden}
-  #log-out{font-family:'Cascadia Code','Fira Mono',monospace;font-size:.72rem;line-height:1.55;
-            color:#a1a1aa;padding:.75rem 1rem;height:340px;overflow-y:auto;
-            white-space:pre-wrap;word-break:break-all}
-  .log-ts{color:#52525b}.log-info{color:#7c6af7}.log-warn{color:#facc15}.log-err{color:#e06c75}
-  #log-scroll-btn{position:absolute;bottom:.5rem;right:.75rem;background:#27272a;color:#a1a1aa;
-                   font-size:.68rem;padding:.2rem .55rem;border-radius:4px;border:1px solid #3f3f46;
-                   cursor:pointer;opacity:.8}
-  #log-scroll-btn:hover{opacity:1}
-</style>
-</head>
-<body>
-<div class="hrow">
-  <div><h1>MRStashDeviceAuth</h1><p class="sub">Device pairing &amp; stream access management</p></div>
-  <span class="pill"><span class="dot"></span>Sidecar running</span>
-</div>
-
-<section>
-  <h2>⏳ Pending Pairing Requests</h2>
-  <div id="pending-list"><p class="empty">Loading…</p></div>
-</section>
-
-<section>
-  <h2>✅ Paired Devices</h2>
-  <div id="device-list"><p class="empty">Loading…</p></div>
-</section>
-
-<section>
-  <h2>📋 Sidecar Log</h2>
-  <div class="log-toolbar">
-    <label for="log-lines">Lines:</label>
-    <select id="log-lines">
-      <option value="50">50</option>
-      <option value="150" selected>150</option>
-      <option value="500">500</option>
-    </select>
-  </div>
-  <div id="log-wrap">
-    <div id="log-out">Loading log…</div>
-    <button id="log-scroll-btn">↓ Auto</button>
-  </div>
-</section>
-
-<script>
-const $=id=>document.getElementById(id);
-function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
-
-let autoScroll=true;
-const logOut=$('log-out'),scrollBtn=$('log-scroll-btn');
-scrollBtn.addEventListener('click',()=>{
-  autoScroll=!autoScroll;
-  scrollBtn.textContent=autoScroll?'↓ Auto':'⏸ Paused';
-  scrollBtn.style.color=autoScroll?'':'#facc15';
-  if(autoScroll)logOut.scrollTop=logOut.scrollHeight;
-});
-logOut.addEventListener('scroll',()=>{
-  const atBottom=logOut.scrollHeight-logOut.scrollTop-logOut.clientHeight<32;
-  if(!atBottom&&autoScroll){autoScroll=false;scrollBtn.textContent='⏸ Paused';scrollBtn.style.color='#facc15';}
-});
-function colorizeLine(line){
-  const e=esc(line).replace(/(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})/g,'<span class="log-ts">$1</span>');
-  if(/\bERROR\b|\bCRITICAL\b/i.test(line))return`<span class="log-err">${e}</span>`;
-  if(/\bWARN(ING)?\b/i.test(line))return`<span class="log-warn">${e}</span>`;
-  if(/\bINFO\b/i.test(line))return`<span class="log-info">${e}</span>`;
-  return e;
-}
-async function loadLog(){
-  const n=$('log-lines').value;
-  try{const res=await fetch(`/logs?n=${n}`);const{lines}=await res.json();
-    logOut.innerHTML=lines.map(colorizeLine).join('\n');
-    if(autoScroll)logOut.scrollTop=logOut.scrollHeight;
-  }catch(e){if(logOut.textContent.includes('Loading'))logOut.textContent='Could not load log.';}
-}
-$('log-lines').addEventListener('change',loadLog);
-
-async function loadPending(){
-  const res=await fetch('/pending');const items=await res.json();const el=$('pending-list');
-  if(!items.length){el.innerHTML='<p class="empty">No pending requests.</p>';return;}
-  el.innerHTML=items.map(i=>`
-    <div class="card">
-      <div class="info"><strong>${esc(i.device_name)}</strong><small>Expires in ${i.expires_in}s</small></div>
-      <div class="code">${esc(i.code)}</div>
-      <div class="actions">
-        <form method="POST" action="/pair/approve" style="display:inline">
-          <input type="hidden" name="code" value="${esc(i.code)}">
-          <button class="btn-approve">Approve</button>
-        </form>
-        <form method="POST" action="/pair/deny" style="display:inline">
-          <input type="hidden" name="code" value="${esc(i.code)}">
-          <button class="btn-deny">Deny</button>
-        </form>
-      </div>
-    </div>`).join('');
-}
-
-async function loadDevices(){
-  const res=await fetch('/devices');const items=await res.json();const el=$('device-list');
-  if(!items.length){el.innerHTML='<p class="empty">No paired devices.</p>';return;}
-  const host=window.location.host;
-  el.innerHTML=items.map(i=>`
-    <div class="card">
-      <div class="info">
-        <strong>${esc(i.device_name)}</strong>
-        <small>Paired ${esc(i.paired_at.slice(0,10))}${i.last_seen?' · Last seen '+esc(i.last_seen.slice(0,16).replace('T',' ')):''}
-        </small>
-        <div class="stream-url">Stream: http://${esc(host)}/stream/&lt;scene_id&gt;?token=${esc(i.token_id)}</div>
-      </div>
-      <div class="actions">
-        <button class="btn-revoke" onclick="revoke('${esc(i.token_id)}',this)">Revoke</button>
-      </div>
-    </div>`).join('');
-}
-
-async function revoke(id,btn){
-  if(!confirm('Revoke this device? It will need to re-pair.'))return;
-  btn.disabled=true;
-  await fetch('/revoke',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token_id:id})});
-  loadDevices();
-}
-
-async function refresh(){await Promise.all([loadPending(),loadDevices(),loadLog()]);}
-refresh();
-setInterval(()=>Promise.all([loadPending(),loadDevices()]),5000);
-setInterval(loadLog,5000);
-</script>
-</body>
-</html>"""
-
-
-@app.get("/")
-def approval_ui():
-    return APPROVAL_UI
 
 
 # ---------------------------------------------------------------------------
@@ -1045,7 +760,7 @@ def _check_already_running() -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Port / config from Stash's stdin JSON
+# Config from Stash's stdin JSON
 # ---------------------------------------------------------------------------
 
 def _get_port(stash_input: dict) -> int:
@@ -1060,10 +775,6 @@ def _get_port(stash_input: dict) -> int:
 
 
 def _get_stash_base(stash_input: dict) -> str:
-    """
-    Build the internal Stash GraphQL URL from the server_connection block.
-    Falls back to localhost:9999.
-    """
     conn = stash_input.get("server_connection", {})
     scheme = conn.get("Scheme", "http")
     host   = conn.get("Host", "0.0.0.0")
@@ -1078,7 +789,7 @@ def _get_stash_base(stash_input: dict) -> str:
 # ---------------------------------------------------------------------------
 
 def main():
-    global STASH_BASE, STASH_GRAPHQL_URL
+    global STASH_BASE, STASH_GRAPHQL_URL, ADMIN_SECRET
 
     try:
         stash_input_fd = sys.stdin.fileno()
@@ -1100,14 +811,16 @@ def main():
     STASH_GRAPHQL_URL = f"{STASH_BASE}/graphql"
     log.info("Stash internal URL: %s", STASH_BASE)
 
+    ADMIN_SECRET = _load_or_create_admin_secret()
+    log.info("Admin secret loaded (len=%d)", len(ADMIN_SECRET))
+
     global devices
     devices = _load_devices()
 
     port = _get_port(stash_input)
-    log.info("Starting MRStashDeviceAuth sidecar on :%d (PID %d)", port, os.getpid())
+    log.info("Starting StashDeviceAuth sidecar on :%d (PID %d)", port, os.getpid())
 
-    # Daemonize — detach from Stash's task runner so the task completes
-    # immediately while the sidecar keeps running in the background.
+    # Daemonize
     pid = os.fork()
     if pid > 0:
         log.info("Parent exiting — child PID %d will serve requests", pid)
