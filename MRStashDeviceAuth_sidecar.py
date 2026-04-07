@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-StashDeviceAuth Sidecar — stashdeviceauth_sidecar.py  v0.4.0
+MRStashDeviceAuth Sidecar — MRStashDeviceAuth_sidecar.py  v0.4.0
 
 Flask HTTP server that runs inside the Stash Docker container on port 9997
 (configurable). Stash executes this via the plugin task system.
@@ -14,7 +14,7 @@ Changelog v0.4.0
   sessions can read.
 - The public management HTML UI has been removed. The root page is now a
   static stub directing users to open Stash. All device management happens
-  inside a modal in the Stash SPA (stashdeviceauth.js).
+  inside a modal in the Stash SPA (MRStashDeviceAuth.js).
 - /pair/approve, /pair/deny, /revoke now return JSON instead of redirecting,
   and accept both JSON and form bodies for backward compatibility.
 - Streaming, screenshot, graphql proxy, /pair, /pair/status, /auth/validate,
@@ -72,10 +72,10 @@ from pathlib import Path
 # ---------------------------------------------------------------------------
 logging.basicConfig(
     level=logging.INFO,
-    format="[StashDeviceAuth] %(asctime)s %(levelname)s %(message)s",
+    format="[MRStashDeviceAuth] %(asctime)s %(levelname)s %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )
-log = logging.getLogger("stashdeviceauth")
+log = logging.getLogger("MRStashDeviceAuth")
 
 try:
     import yaml
@@ -84,7 +84,7 @@ try:
     log.info("All dependencies imported successfully.")
 except ImportError as exc:
     logging.basicConfig()
-    logging.getLogger("stashdeviceauth").error(
+    logging.getLogger("MRStashDeviceAuth").error(
         "Missing dependency — run: pip3 install flask requests pyyaml --break-system-packages\n%s", exc
     )
     sys.exit(1)
@@ -137,7 +137,7 @@ def _load_or_create_admin_secret() -> str:
     """
     Read admin_secret.txt, or generate a new 64-char hex secret if the file
     doesn't exist or is empty. Also writes the secret to a plugin asset file
-    so the Stash UI (via authenticated /plugin/StashDeviceAuth/assets/ path)
+    so the Stash UI (via authenticated /plugin/MRStashDeviceAuth/assets/ path)
     can read it.
     """
     secret = ""
@@ -377,7 +377,7 @@ def health():
 _STUB_HTML = """<!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8">
-<title>StashDeviceAuth</title>
+<title>MRStashDeviceAuth</title>
 <style>
 body{font-family:system-ui,-apple-system,sans-serif;background:#0e0e12;color:#d4d4d8;
      padding:2rem;max-width:40rem;margin:auto;line-height:1.6}
@@ -385,7 +385,7 @@ h1{color:#fff;font-size:1.4rem;margin-bottom:.5rem}
 p{color:#a1a1aa}
 code{background:#18181f;padding:.15rem .4rem;border-radius:4px;font-size:.85em}
 </style></head><body>
-<h1>StashDeviceAuth Sidecar</h1>
+<h1>MRStashDeviceAuth Sidecar</h1>
 <p>This service is managed from inside Stash. Open Stash in your browser,
 sign in, and click the <strong>device auth</strong> icon in the top navigation bar
 to manage pairing requests and paired devices.</p>
@@ -818,7 +818,7 @@ def main():
     devices = _load_devices()
 
     port = _get_port(stash_input)
-    log.info("Starting StashDeviceAuth sidecar on :%d (PID %d)", port, os.getpid())
+    log.info("Starting MRStashDeviceAuth sidecar on :%d (PID %d)", port, os.getpid())
 
     # Daemonize
     pid = os.fork()

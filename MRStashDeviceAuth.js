@@ -1,5 +1,5 @@
 /**
- * StashDeviceAuth — stashdeviceauth.js  v0.6.0
+ * MRStashDeviceAuth — MRStashDeviceAuth.js  v0.6.0
  *
  * Injected into Stash's web UI by the plugin system.
  *
@@ -8,7 +8,7 @@
  * - Device management UI is now an in-SPA React modal rather than an
  *   external HTML page on port 9997. All admin calls ride on a shared
  *   secret (X-Admin-Secret) that is only retrievable via an authenticated
- *   Stash session (/plugin/StashDeviceAuth/assets/admin_secret.json).
+ *   Stash session (/plugin/MRStashDeviceAuth/assets/admin_secret.json).
  * - The navbar icon is now a <button> that opens the modal. No more
  *   target="_blank" to the sidecar's own port.
  * - Self-healing health-check and "Start Sidecar" task triggering are
@@ -18,8 +18,8 @@
 (function () {
     "use strict";
 
-    const PLUGIN_ID            = "stashdeviceauth";
-    const PLUGIN_NAME          = "StashDeviceAuth"; // for asset paths
+    const PLUGIN_ID            = "MRStashDeviceAuth";
+    const PLUGIN_NAME          = "MRStashDeviceAuth"; // for asset paths
     const DEFAULT_SIDECAR_PORT = 9997;
     let   SIDECAR_BASE         = `http://${window.location.hostname}:${DEFAULT_SIDECAR_PORT}`;
     const HEALTH_INTERVAL_MS   = 15_000;
@@ -558,7 +558,7 @@
     function openDeviceAuthModal() {
         if (!React || !ReactDOM) {
             console.error(`[${PLUGIN_ID}] React/ReactDOM not available — cannot render modal.`);
-            alert("StashDeviceAuth: React is not available. Check browser console.");
+            alert("MRStashDeviceAuth: React is not available. Check browser console.");
             return;
         }
         injectStyles();
