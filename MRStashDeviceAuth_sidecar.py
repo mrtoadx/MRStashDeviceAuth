@@ -32,6 +32,7 @@ Endpoints
     POST /graphql                   Authenticated GraphQL proxy (device token)
     GET  /stream/<scene_id>         Authenticated stream proxy (device token)
     GET  /screenshot/<scene_id>     Authenticated screenshot proxy (device token)
+    GET  /preview/<scene_id>        Authenticated preview proxy (device token)
 
   Admin-secret gated:
     GET  /logs?n=<lines>            Tail sidecar.log
@@ -276,6 +277,39 @@ def _get_scene_stream_url(scene_id: str):
         return None
     return info["direct"]
 
+
+def _get_scene_preview_url(scene_id: str):
+    """Resolve the MP4 preview URL for a scene via GraphQL."""
+    query = """
+    query FindScene($id: ID!) {
+      findScene(id: $id) {
+        id
+        paths { preview }
+      }
+    }
+    """
+    try:
+        resp = requests.post(
+            STASH_GRAPHQL_URL,
+            json={"query": query, "variables": {"id": scene_id}},
+            headers=_stash_headers(),
+            timeout=10,
+        )
+        payload = resp.json()
+        if "errors" in payload:
+            log.warning("GraphQL errors in _get_scene_preview_url for scene %s: %s",
+                        scene_id, payload["errors"])
+        data = payload.get("data")
+        if not data or not data.get("findScene"):
+            return None
+        preview = data["findScene"]["paths"].get("preview")
+        if not preview:
+            return None
+        # Strip any leaked apikey query param the way _get_scene_streams does
+        return re.sub(r"[?&]apikey=[^&]*", "", preview).rstrip("?&")
+    except Exception as exc:
+        log.warning("Could not resolve preview for scene %s: %s", scene_id, exc, exc_info=True)
+        return None
 
 # ---------------------------------------------------------------------------
 # Token validation
@@ -730,6 +764,55 @@ def screenshot_proxy(scene_id: str):
         headers=response_headers,
     )
 
+@app.get("/preview/<scene_id>")
+def preview_proxy(scene_id: str):
+    token_id = _extract_token()
+    if not _validate_token(token_id):
+        abort(401, description="Invalid or missing device token.")
+
+    preview_url = _get_scene_preview_url(scene_id)
+    if preview_url is None:
+        # 404 without a body so the client can quietly fall back to the still
+        return ("", 404)
+
+    upstream_headers = {}
+    if "Range" in request.headers:
+        upstream_headers["Range"] = request.headers["Range"]
+    api_key = _read_stash_api_key()
+    if api_key:
+        upstream_headers["ApiKey"] = api_key
+
+    try:
+        upstream = requests.get(
+            preview_url,
+            headers=upstream_headers,
+            stream=True,
+            timeout=(5, None),
+        )
+    except requests.exceptions.ConnectionError:
+        return jsonify({"error": "Could not reach Stash preview endpoint"}), 502
+
+    response_headers = {
+        k: v for k, v in upstream.headers.items()
+        if k in _FORWARD_RESPONSE_HEADERS
+    }
+    response_headers.setdefault("Accept-Ranges", "bytes")
+    # Previews are immutable per scene/regen — let the client cache aggressively
+    response_headers.setdefault("Cache-Control", "max-age=86400")
+
+    def generate():
+        try:
+            for chunk in upstream.iter_content(chunk_size=STREAM_CHUNK_SIZE):
+                if chunk:
+                    yield chunk
+        finally:
+            upstream.close()
+
+    return Response(
+        stream_with_context(generate()),
+        status=upstream.status_code,
+        headers=response_headers,
+    )
 
 # ---------------------------------------------------------------------------
 # PID management
