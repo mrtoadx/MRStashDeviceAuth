@@ -834,6 +834,13 @@ def _check_already_running() -> bool:
         if pid == os.getpid():
             return False
         os.kill(pid, 0)
+        # Extra check: confirm the process is actually our sidecar
+        try:
+            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace")
+            if "MRStashDeviceAuth_sidecar" not in cmdline:
+                raise ProcessLookupError  # not our process
+        except (FileNotFoundError, PermissionError):
+            raise ProcessLookupError
         return True
     except (ValueError, ProcessLookupError):
         PID_FILE.unlink(missing_ok=True)
