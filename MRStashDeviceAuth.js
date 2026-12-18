@@ -1,5 +1,10 @@
 /**
- * MRStashDeviceAuth — MRStashDeviceAuth.js  v0.8.0
+ * MRStashDeviceAuth — MRStashDeviceAuth.js  v0.9.0
+ *
+ * Changelog v0.9.0
+ * ----------------
+ * - Settings tab: "Plugin tools for headsets" (plugin_tools), which lets the
+ *   headset's MR Stash button run the MRStash plugins through the sidecar.
  *
  * Changelog v0.8.0
  * ----------------
