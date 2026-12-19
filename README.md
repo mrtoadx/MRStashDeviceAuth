@@ -101,6 +101,23 @@ until you trigger **Start Sidecar** manually, which replaces the old process.
    ```
    Store this token on the headset (PlayerPrefs, etc.).
 
+### Approving from your phone (MR Stash for iPhone)
+
+A paired device can approve pairing requests too, once you allow it: in
+Stash, **Device Auth → Devices**, tick **Can approve pairings** on that
+device's card (off by default; only the Stash UI can turn it on). The MR Stash
+iPhone app then notifies you when a headset asks to pair. Tapping the
+notification only opens the app on the request (device name, code, when and
+from which address it asked); you approve or deny it there. Devices approved
+this way show **Approved by <device>** in the list.
+
+The app reads `GET /approvals` (a long-poll: pass the `seq` from the last
+answer as `since` and `wait=25`, and the sidecar answers as soon as a request
+appears or is resolved) and sends `POST /approvals/approve` or
+`/approvals/deny` with `{"code": "483921"}`, all with its device token.
+Without the switch `/approvals` answers `{"allowed": false}` and the other two
+answer 403.
+
 ---
 
 ## Unity 6 Integration
@@ -154,6 +171,10 @@ built-in VideoPlayer without a third-party plugin (AVPro Video, HISPlayer).
 | POST | `/pair/deny` | none (localhost UI) | Deny a code |
 | GET | `/pending` | none | List pending codes |
 | GET | `/devices` | none | List paired devices |
+| POST | `/devices/approver` | admin | Let a device approve pairings `{token_id, can_approve}` |
+| GET | `/approvals` | Bearer token | Pending pairing requests, for a device with **Can approve pairings** (long-poll with `since`/`wait`) |
+| POST | `/approvals/approve` | Bearer token | Approve a pairing code from that device |
+| POST | `/approvals/deny` | Bearer token | Deny a pairing code from that device |
 | POST | `/revoke` | none | Revoke a device token |
 | POST | `/graphql` | Bearer token | Authenticated GraphQL proxy |
 | GET | `/stream/<id>` | ?token= | Authenticated stream proxy |

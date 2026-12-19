@@ -1,5 +1,12 @@
 /**
- * MRStashDeviceAuth — MRStashDeviceAuth.js  v0.10.1
+ * MRStashDeviceAuth — MRStashDeviceAuth.js  v0.11.0
+ *
+ * Changelog v0.11.0
+ * -----------------
+ * - Devices tab: a "Can approve pairings" switch per paired device (off by
+ *   default). With it on, that device (the iPhone app) may approve or deny
+ *   pairing requests itself, after a notification. Devices approved that way
+ *   say who approved them; pending requests show when and from where.
  *
  * Changelog v0.10.1
  * -----------------
@@ -708,6 +715,26 @@
             refresh();
         }
 
+        async function setApprover(d, value) {
+            if (value && !(await askConfirm(
+                `Let "${d.device_name}" approve pairing requests?`,
+                ["It will be notified of new pairing requests and can approve them, which gives the new device the same access to your library.",
+                 "Only turn this on for your own phone."],
+                "Turn on", false))) return;
+            setDevs((list) => list.map((x) => x.token_id === d.token_id ? { ...x, can_approve: value } : x));
+            try {
+                const res = await sidecarAdmin("/devices/approver", {
+                    method: "POST",
+                    body: JSON.stringify({ token_id: d.token_id, can_approve: value }),
+                });
+                if (!res.ok) {
+                    const j = await res.json().catch(() => ({}));
+                    setError(j.error || `Saving failed (${res.status}). Is the sidecar up to date?`);
+                }
+            } catch (e) { setError(e.message); }
+            refresh();
+        }
+
         async function revoke(tokenId, name) {
             if (!(await askConfirm(`Revoke "${name}"?`, ["It will need to pair again."], "Revoke", true))) return;
             try {
@@ -1093,7 +1120,11 @@
                         ce("div", { key: p.code, className: "sda-card" },
                             ce("div", { className: "sda-card-info" },
                                 ce("strong", null, p.device_name || "Unknown device"),
-                                ce("small", null, `Expires in ${p.expires_in}s`)
+                                ce("small", null,
+                                    `Expires in ${p.expires_in}s` +
+                                    (p.requested_at ? ` · Asked ${new Date(p.requested_at).toLocaleTimeString()}` : "") +
+                                    (p.ip ? ` · From ${p.ip}` : "")
+                                )
                             ),
                             ce("div", { className: "sda-code" }, p.code),
                             ce("div", { className: "sda-actions" },
@@ -1122,7 +1153,15 @@
                                 ce("small", null,
                                     `Paired ${(d.paired_at || "").slice(0, 10)}` +
                                     (d.last_seen ? ` · Last seen ${d.last_seen.slice(0, 16).replace("T", " ")}` : "") +
-                                    ` · Token ${d.token_hint}`
+                                    ` · Token ${d.token_hint}` +
+                                    (d.approved_by ? ` · Approved by ${d.approved_by}` : "")
+                                ),
+                                ce("label", { className: "sda-check", style: { marginTop: "0.35rem" }, title: "Get notified of pairing requests on this device and approve or deny them there (MR Stash for iPhone)." },
+                                    ce("input", {
+                                        type: "checkbox", checked: !!d.can_approve,
+                                        onChange: (e) => setApprover(d, e.target.checked),
+                                    }),
+                                    "Can approve pairings"
                                 )
                             ),
                             ce("div", { className: "sda-actions" },
