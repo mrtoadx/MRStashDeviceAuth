@@ -118,6 +118,14 @@ appears or is resolved) and sends `POST /approvals/approve` or
 Without the switch `/approvals` answers `{"allowed": false}` and the other two
 answer 403.
 
+You can also approve a code in Stash itself from the phone's browser (the
+pairing screen's **Open Stash in browser** link). On a phone held upright Stash
+puts its navbar at the bottom of the screen: with MRStashHub, tap the MRStash
+logo there and the menu opens upwards (MRStashHub 1.0.1 or later; 1.0.0 opened
+it below the screen, so no entries showed). The Device Auth window fits phone
+screens from 0.11.1: the code and its Approve / Deny buttons wrap onto their own
+line.
+
 ---
 
 ## Unity 6 Integration
